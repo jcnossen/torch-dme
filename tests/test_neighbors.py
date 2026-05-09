@@ -41,9 +41,13 @@ def dim(request):
     return request.param
 
 
-@pytest.fixture(params=["bf", "grid"])
+@pytest.fixture(params=["bf", "grid", "hash"])
 def backend(request):
-    return nb.BruteForceBackend(chunk_size=64) if request.param == "bf" else nb.GridHashBackend()
+    if request.param == "bf":
+        return nb.BruteForceBackend(chunk_size=64)
+    if request.param == "grid":
+        return nb.GridHashBackend()
+    return nb.SpatialHashBackend(num_buckets=128)
 
 
 def _random_coords(N: int, D: int, seed: int = 0, scale: float = 5.0) -> np.ndarray:
@@ -96,6 +100,37 @@ def test_max_neighbors_cap_grid_hash(dim):
     edges = nb.GridHashBackend().query(torch.from_numpy(coords), max_neighbors=cap)
     expected = _naive_pairs(coords, max_neighbors=cap)
     assert _edges_to_set(edges) == expected
+
+
+def test_spatial_hash_matches_naive(dim):
+    coords = _random_coords(80, dim, seed=6)
+    expected = _naive_pairs(coords)
+    edges = nb.SpatialHashBackend(num_buckets=64).query(torch.from_numpy(coords))
+    assert _edges_to_set(edges) == expected
+
+
+def test_spatial_hash_max_neighbors_cap(dim):
+    coords = _random_coords(60, dim, seed=7, scale=2.0)
+    cap = 3
+    edges = nb.SpatialHashBackend(num_buckets=128).query(
+        torch.from_numpy(coords), max_neighbors=cap
+    )
+    expected = _naive_pairs(coords, max_neighbors=cap)
+    assert _edges_to_set(edges) == expected
+
+
+def test_spatial_hash_collision_rejection(dim):
+    """With a tiny bucket count almost every cell collides; collision check
+    must still produce the correct pair set."""
+    coords = _random_coords(120, dim, seed=8, scale=3.0)
+    expected = _naive_pairs(coords)
+    edges = nb.SpatialHashBackend(num_buckets=4).query(torch.from_numpy(coords))
+    assert _edges_to_set(edges) == expected
+
+
+def test_spatial_hash_rejects_non_power_of_two_buckets():
+    with pytest.raises(ValueError):
+        nb.SpatialHashBackend(num_buckets=100)
 
 
 def test_empty_input(dim, backend):

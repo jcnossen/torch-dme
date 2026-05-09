@@ -5,7 +5,9 @@ Mirrors the C++ reference at jcnossen/drift-estimation `DriftEstimation.cu`
 assumed to have already been filtered out at neighbor-list build time, so
 this function just iterates the edge list directly.
 
-Score = (1/N) * sum_i log(Z_i) = -entropy_bound (per the paper).
+Score = sum_i log(Z_i) = -entropy_bound * N (per the paper). The C++
+reference accumulates the unnormalized sum so that step_init=1e-6 gives
+sensible knot updates regardless of N — we match that convention here.
 The optimizer ascends `score`, equivalent to descending the entropy bound.
 """
 from __future__ import annotations
@@ -48,7 +50,7 @@ def entropy_score(
     *,
     per_spot_crlb: bool = False,
 ) -> Tensor:
-    """DME entropy-bound score: (1/N) * sum_i log(Z_i).
+    """DME entropy-bound score: sum_i log(Z_i).
 
     Args:
         undrifted: (N, D) — positions with the current drift estimate removed.
@@ -94,4 +96,4 @@ def entropy_score(
     Z = torch.ones(N, device=device, dtype=dtype)
     Z = Z.scatter_add(0, i, contributions)
 
-    return Z.log().mean()
+    return Z.log().sum()

@@ -16,6 +16,7 @@ v1 limitations / deferred features:
 """
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 import numpy as np
@@ -26,6 +27,14 @@ from . import cost
 from . import neighbors as nb
 from . import spline as sp
 from .optim import AdaptiveStepGD
+
+
+def _estimate_state_bytes(N: int, num_frames: int, ndims: int, frames_per_bin: int, dtype: torch.dtype) -> int:
+    """Rough estimate of float-tensor memory beyond the neighbor list."""
+    elem = torch.tensor([], dtype=dtype).element_size()
+    B = sp.num_bins(num_frames, frames_per_bin)
+    # positions, undrifted, framenum, drift_per_frame, spline state + grad + 2 prev copies, edge_index (2,E) ignored here
+    return elem * (N * ndims * 2 + num_frames * ndims + B * ndims * 4) + N * 8  # framenum int64
 
 
 def _as_tensor(x, *, device, dtype):
@@ -47,6 +56,8 @@ def estimate_drift_pass(
     search_range_factor: float = 3.0,
     backend: nb.NeighborBackend | None = None,
     progress_cb: Callable[[int, float, Tensor], None] | None = None,
+    verbose: bool = False,
+    label: str = "pass",
 ) -> tuple[Tensor, float]:
     """Run one DME estimation pass and return (drift_per_frame, final_score).
 
@@ -89,10 +100,22 @@ def estimate_drift_pass(
 
     optimizer = AdaptiveStepGD(spline_module.knots, step_init=step_init)
     if backend is None:
-        backend = nb.GridHashBackend()
+        backend = nb.SpatialHashBackend(verbose=verbose)
+    elif verbose and hasattr(backend, "verbose"):
+        backend.verbose = True
     neighbor_list = nb.NeighborList(backend=backend)
 
+    if verbose:
+        sr_str = ", ".join(f"{float(v):.4g}" for v in search_range)
+        print(
+            f"[{label}] N={N:,}, F={num_frames:,}, D={D}, frames_per_bin={frames_per_bin}, "
+            f"knots={spline_module.num_knots}, search_range=({sr_str}), "
+            f"max_iter={max_iterations}, max_neighbors={max_neighbors}, device={device}"
+        )
+
     final_score = float("nan")
+    rebuild_count = 0
+    t_start = time.time()
     for it in range(max_iterations):
         if optimizer.stopped:
             break
@@ -101,6 +124,8 @@ def estimate_drift_pass(
         undrifted = positions - drift_per_frame[framenum]  # (N, D), differentiable
 
         if neighbor_list.needs_rebuild(drift_per_frame.detach()):
+            if verbose and rebuild_count == 0:
+                print(f"[{label}] iter {it}: building neighbor list...")
             neighbor_list.build(
                 undrifted.detach(),
                 framenum,
@@ -108,6 +133,9 @@ def estimate_drift_pass(
                 search_range,
                 max_neighbors=max_neighbors,
             )
+            rebuild_count += 1
+            if verbose and rebuild_count == 1:
+                print(f"[{label}] edges after filter: {neighbor_list.num_edges:,}")
 
         score_t = cost.entropy_score(
             undrifted, crlb, neighbor_list.edge_index, per_spot_crlb=per_spot_crlb
@@ -129,6 +157,13 @@ def estimate_drift_pass(
 
         if progress_cb is not None:
             progress_cb(it, score_val, drift_per_frame.detach())
+
+    if verbose:
+        elapsed = time.time() - t_start
+        print(
+            f"[{label}] done in {elapsed:.2f}s after {it + 1} iter, "
+            f"{rebuild_count} neighbor rebuild(s), final score={final_score:.6g}"
+        )
 
     with torch.no_grad():
         return spline_module().detach(), final_score
@@ -152,7 +187,7 @@ def dme_estimate(
     initialEstimate=None,
     rccZoom=2,  # ignored; only used for RCC
     estimatePrecision=True,
-    maxNeighbors=1000,
+    maxNeighbors=100,
     maxIterations=2000,
     coarseMaxIterations=1000,
     useDebugLibrary=False,  # ignored
@@ -160,6 +195,7 @@ def dme_estimate(
     traces=None,
     device=None,
     dtype=torch.float32,
+    verbose=True,
 ):
     """Drift estimation by entropy minimization. Mirrors `dme.dme_estimate`.
 
@@ -216,7 +252,22 @@ def dme_estimate(
         framenum = framenum[keep_idx]
         if perSpotCRLB:
             crlb = crlb[keep_idx]
+        if verbose:
+            print(f"[dme] maxspots={maxspots:,} -> kept brightest {N:,} -> {positions.shape[0]:,}")
         N = positions.shape[0]
+
+    if verbose:
+        crlb_str = ", ".join(
+            f"{float(v):.4g}" for v in (crlb.mean(dim=0) if crlb.dim() == 2 else crlb)
+        )
+        state_bytes = _estimate_state_bytes(N, numframes, ndims, int(framesperbin), dtype)
+        print(
+            f"[dme] N={N:,}, frames={numframes:,}, dims={ndims}, device={device}, dtype={dtype}\n"
+            f"[dme] framesperbin={framesperbin}, coarseFramesPerBin={coarseFramesPerBin}, "
+            f"maxIter={maxIterations}, coarseMaxIter={coarseMaxIterations}, maxNeighbors={maxNeighbors}\n"
+            f"[dme] crlb mean=({crlb_str}), per_spot={perSpotCRLB}, "
+            f"state arrays ~{state_bytes/1e6:.0f} MB"
+        )
 
     if initialEstimate is not None:
         initial_drift = _as_tensor(initialEstimate, device=device, dtype=dtype)
@@ -242,6 +293,8 @@ def dme_estimate(
             frames_per_bin=int(coarseFramesPerBin),
             max_iterations=int(coarseMaxIterations),
             max_neighbors=int(maxNeighbors),
+            verbose=verbose,
+            label="coarse",
         )
 
     # ---- main pass ----
@@ -250,6 +303,8 @@ def dme_estimate(
         frames_per_bin=int(framesperbin),
         max_iterations=int(maxIterations),
         max_neighbors=int(maxNeighbors),
+        verbose=verbose,
+        label="main",
     )
 
     drift = drift - drift.mean(dim=0, keepdim=True)
@@ -270,6 +325,8 @@ def dme_estimate(
         frames_per_bin=int(framesperbin),
         max_iterations=int(maxIterations),
         max_neighbors=int(maxNeighbors),
+        verbose=verbose,
+        label="set1",
     )
     drift_set2, _ = estimate_drift_pass(
         positions[set2], framenum[set2],
@@ -278,6 +335,8 @@ def dme_estimate(
         frames_per_bin=int(framesperbin),
         max_iterations=int(maxIterations),
         max_neighbors=int(maxNeighbors),
+        verbose=verbose,
+        label="set2",
     )
     drift_set1 = drift_set1 - drift_set1.mean(dim=0, keepdim=True)
     drift_set2 = drift_set2 - drift_set2.mean(dim=0, keepdim=True)

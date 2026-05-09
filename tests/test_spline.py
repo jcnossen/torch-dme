@@ -130,8 +130,8 @@ def test_evaluate_is_differentiable_wrt_state():
 
 
 def test_catmull_rom_spline_1d_matches_evaluate():
-    """The standalone Spline1D (extracted from pytweezer) must produce the
-    same output as the helper `evaluate` for matching coords."""
+    """The standalone Spline1D must produce the same output as the helper
+    `evaluate` for matching coords."""
     torch.manual_seed(0)
     knots = torch.randn(12, 2, dtype=torch.float64)
     coord = torch.linspace(0.0, 11.0, 73, dtype=torch.float64)

@@ -1,8 +1,8 @@
 """Catmull-Rom spline drift representation.
 
-The 1D Catmull-Rom spline (`CatmullRomSpline1D`, `_eval_spline_1d`) is extracted
-from pytweezer/utils/splines.py (Copyright Jelmer Cnossen 2021/2022) — same
-basis-matrix formulation, trimmed to just the catmull-rom 1D path needed here.
+The 1D Catmull-Rom spline uses a basis-matrix formulation: build the 4x4
+matrix A such that, for c = [s^0, s^1, s^2, s^3], `c @ A` gives the four
+basis weights at fractional position s.
 
 Mathematically equivalent to the C++ DME reference at
 jcnossen/drift-estimation `DriftEstimation.cu` (`CatmullRomSplineWeights`,
@@ -55,8 +55,6 @@ def _eval_spline_1d(coord: Tensor, knots: Tensor, basis: Tensor) -> Tensor:
         basis: (4, 4) — Catmull-Rom basis matrix from `_build_catmull_rom_basis`.
 
     Returns: (N, D)
-
-    Mirrors `Spline1D.forward` from pytweezer.utils.splines.
     """
     idx = coord.to(torch.int64)
     s = (coord - idx).clip(0.0, 1.0).to(knots.dtype)

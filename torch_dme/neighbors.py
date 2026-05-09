@@ -40,8 +40,9 @@ class NeighborBackend(Protocol):
 class BruteForceBackend:
     """Chunked-cdist neighbor search. Memory: chunk_size * N * 4 bytes per chunk."""
 
-    def __init__(self, chunk_size: int = 4096):
+    def __init__(self, chunk_size: int = 4096, verbose: bool = False):
         self.chunk_size = int(chunk_size)
+        self.verbose = bool(verbose)
 
     def query(self, coords_scaled: Tensor, max_neighbors: int = -1) -> Tensor:
         N = coords_scaled.shape[0]
@@ -86,7 +87,29 @@ class BruteForceBackend:
 class GridHashBackend:
     """Uniform grid cell-list. In rescaled coords (radius=1) cells have edge 1,
     so candidate neighbors are in the 3^D cells centered on each query point.
+
+    Source points are processed in chunks to keep peak memory bounded — dense
+    clusters (e.g. a nanoruler binding site with thousands of co-located
+    emissions) can otherwise materialize huge candidate-edge intermediates.
+
+    Args:
+        chunk_size: max source points per chunk; the actual chunk size is
+            additionally capped so peak candidate count never exceeds
+            `peak_candidate_budget`.
+        peak_candidate_budget: hard ceiling on raw candidate edges held in a
+            single chunk (each one costs ~60 bytes total across the int64 +
+            float32 work arrays). Tune down on memory-tight devices.
     """
+
+    def __init__(
+        self,
+        chunk_size: int = 8192,
+        peak_candidate_budget: int = 20_000_000,
+        verbose: bool = False,
+    ):
+        self.chunk_size = int(chunk_size)
+        self.peak_candidate_budget = int(peak_candidate_budget)
+        self.verbose = bool(verbose)
 
     def query(self, coords_scaled: Tensor, max_neighbors: int = -1) -> Tensor:
         N, D = coords_scaled.shape
@@ -117,7 +140,6 @@ class GridHashBackend:
             sorted_cell, torch.arange(total_cells + 1, device=device, dtype=torch.int64)
         )  # (total_cells + 1,)
 
-        # 4) For each point, gather the 3^D neighbor cells
         offsets = torch.cartesian_prod(
             *[torch.arange(-1, 2, device=device, dtype=torch.int64) for _ in range(D)]
         )  # (3^D, D); for D==1 the result is (3,) — reshape to (3, 1)
@@ -125,48 +147,299 @@ class GridHashBackend:
             offsets = offsets.unsqueeze(-1)
         K = offsets.shape[0]
 
-        nb_cell = cell.unsqueeze(1) + offsets.unsqueeze(0)  # (N, K, D)
-        in_bounds = ((nb_cell >= 0) & (nb_cell < grid)).all(dim=-1)  # (N, K)
-        nb_cell_flat = (nb_cell * strides).sum(-1).clamp_(0, total_cells - 1)  # (N, K)
+        # 4) Cheap per-source candidate count, K loop avoids materializing (N, K, D).
+        src_lens = torch.zeros(N, dtype=torch.int64, device=device)
+        for k_idx in range(K):
+            off = offsets[k_idx]  # (D,)
+            nb_cell_k = cell + off
+            in_bounds_k = ((nb_cell_k >= 0) & (nb_cell_k < grid)).all(dim=-1)
+            nb_flat_k = (nb_cell_k * strides).sum(-1).clamp_(0, total_cells - 1)
+            lens_k = cell_starts[nb_flat_k + 1] - cell_starts[nb_flat_k]
+            src_lens += torch.where(in_bounds_k, lens_k, torch.zeros_like(lens_k))
 
-        starts = cell_starts[nb_cell_flat]  # (N, K)
-        ends = cell_starts[nb_cell_flat + 1]
-        # Zero out ranges for out-of-bounds neighbor cells
-        ends = torch.where(in_bounds, ends, starts)
-        lens = ends - starts  # (N, K)
-
-        # 5) Expand the (point, cell) pairs into a flat list of candidate edges.
-        flat_starts = starts.reshape(-1)
-        flat_lens = lens.reshape(-1)
-        total = int(flat_lens.sum().item())
-        if total == 0:
+        max_per_source = int(src_lens.max().item()) if N > 0 else 0
+        if max_per_source == 0:
             return torch.empty(2, 0, dtype=torch.long, device=device)
 
-        # Each (point, cell) segment expands to `len` candidates.
-        # The candidate's index into the sorted array is start + within-segment offset.
-        seg_starts = flat_starts.repeat_interleave(flat_lens)  # (total,)
-        cum = flat_lens.cumsum(0)
-        cum_starts = torch.cat([torch.zeros(1, dtype=cum.dtype, device=device), cum[:-1]])
-        within = torch.arange(total, device=device, dtype=torch.int64) - cum_starts.repeat_interleave(flat_lens)
-        cand_sorted_idx = seg_starts + within
-        cand_j = sort_idx[cand_sorted_idx]  # back to original point index
+        total_candidates = int(src_lens.sum().item())
+        avg_per_source = total_candidates / max(N, 1)
+        bytes_per_candidate = 8 * 6 + 4 * (D + 1) + 1  # ~6 int64 + diff(D) + d2 + keep
 
-        # Map each candidate back to its source point i.
-        i_per_segment = torch.arange(N, device=device).repeat_interleave(K)  # (N*K,)
-        cand_i = i_per_segment.repeat_interleave(flat_lens)  # (total,)
+        # Cap chunk size so per-chunk peak candidate count stays under the budget.
+        adaptive_cap = max(1, self.peak_candidate_budget // max_per_source)
+        chunk = min(self.chunk_size, adaptive_cap, N)
 
-        # 6) Distance threshold + drop self-pairs
-        diff = coords_scaled[cand_i] - coords_scaled[cand_j]
-        d2 = diff.pow(2).sum(dim=-1)
-        keep = (d2 <= 1.0) & (cand_i != cand_j)
-        rows = cand_i[keep]
-        cols = cand_j[keep]
-        d2_kept = d2[keep]
+        if self.verbose:
+            peak_bytes = chunk * max_per_source * bytes_per_candidate
+            est_total_bytes = total_candidates * bytes_per_candidate
+            print(
+                f"[neighbors] N={N:,}, total_candidates={total_candidates:,} "
+                f"(avg {avg_per_source:.1f}, max {max_per_source:,}/source); "
+                f"chunk={chunk:,} -> peak ~{peak_bytes/1e9:.2f} GB/chunk, "
+                f"~{est_total_bytes/1e9:.2f} GB total work; "
+                f"grid {tuple(int(g) for g in grid)} ({total_cells:,} cells)"
+            )
+        if chunk < 1:
+            raise RuntimeError(
+                f"GridHashBackend: a single source point has {max_per_source:,} "
+                f"candidate neighbors, exceeding peak_candidate_budget="
+                f"{self.peak_candidate_budget:,}. Reduce search_range, lower "
+                f"maxNeighbors, or raise the budget."
+            )
 
-        if 0 < max_neighbors < N:
-            rows, cols = _apply_per_row_topk(rows, cols, d2_kept, N, max_neighbors)
+        # 5) Process source points in chunks
+        rows_list, cols_list = [], []
+        for s_start in range(0, N, chunk):
+            s_end = min(s_start + chunk, N)
+            M = s_end - s_start
+            chunk_cell = cell[s_start:s_end]  # (M, D)
 
-        return torch.stack([rows, cols])
+            nb_cell = chunk_cell.unsqueeze(1) + offsets.unsqueeze(0)  # (M, K, D)
+            in_bounds = ((nb_cell >= 0) & (nb_cell < grid)).all(dim=-1)  # (M, K)
+            nb_cell_flat = (nb_cell * strides).sum(-1).clamp_(0, total_cells - 1)
+
+            starts = cell_starts[nb_cell_flat]  # (M, K)
+            ends = cell_starts[nb_cell_flat + 1]
+            ends = torch.where(in_bounds, ends, starts)
+            lens = ends - starts
+
+            flat_starts = starts.reshape(-1)
+            flat_lens = lens.reshape(-1)
+            total = int(flat_lens.sum().item())
+            if total == 0:
+                continue
+
+            seg_starts = flat_starts.repeat_interleave(flat_lens)
+            cum = flat_lens.cumsum(0)
+            cum_starts = torch.cat(
+                [torch.zeros(1, dtype=cum.dtype, device=device), cum[:-1]]
+            )
+            within = torch.arange(total, device=device, dtype=torch.int64) \
+                - cum_starts.repeat_interleave(flat_lens)
+            cand_j = sort_idx[seg_starts + within]
+
+            i_per_segment = torch.arange(M, device=device).repeat_interleave(K)
+            cand_i_local = i_per_segment.repeat_interleave(flat_lens)
+
+            diff = coords_scaled[cand_i_local + s_start] - coords_scaled[cand_j]
+            d2 = diff.pow(2).sum(dim=-1)
+            keep = (d2 <= 1.0) & (cand_i_local + s_start != cand_j)
+            local_rows = cand_i_local[keep]
+            cols_kept = cand_j[keep]
+            d2_kept = d2[keep]
+
+            if 0 < max_neighbors < N:
+                local_rows, cols_kept = _apply_per_row_topk(
+                    local_rows, cols_kept, d2_kept, M, max_neighbors
+                )
+
+            rows_list.append(local_rows + s_start)
+            cols_list.append(cols_kept)
+
+        if not rows_list:
+            return torch.empty(2, 0, dtype=torch.long, device=device)
+        return torch.stack([torch.cat(rows_list), torch.cat(cols_list)])
+
+
+def _next_pow2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
+# ----------------------------------------------------------------------
+# Spatial-hash backend (bounded buckets + collision check)
+# ----------------------------------------------------------------------
+
+
+class SpatialHashBackend:
+    """Bounded spatial hash (Teschner et al. 2003) with per-candidate
+    collision verification.
+
+    `GridHashBackend` ravels cell coordinates into a *dense* flat index, so its
+    `cell_starts` table grows with the total number of grid cells. For
+    high-resolution / large-FOV / 3D data (e.g. 20 nm cells over 200 μm in 3D
+    -> 10^12 cells) that table would be intractable. This backend instead
+    hashes cell coordinates into a fixed-size bucket array using the classic
+    primed-XOR hash:
+
+        h(c) = (c_0 * p_0) XOR (c_1 * p_1) XOR ... XOR (c_{D-1} * p_{D-1})
+        bucket = h & (num_buckets - 1)         # power-of-2 mask
+
+    Memory is O(num_buckets + N) regardless of grid resolution. Different
+    cells can hash to the same bucket; we keep a per-point dense raveled cell
+    index and reject candidates whose cell index doesn't match the queried
+    cell during the distance scan (the "collision check"). This mirrors the
+    CUDA implementation in `vkgame/python/particlesim.py`.
+
+    Args:
+        num_buckets: hash-table size; auto-set to next_pow2(N) if None.
+            Must be a power of 2.
+        chunk_size, peak_candidate_budget, verbose: see GridHashBackend.
+    """
+
+    # Large odd primes; from Teschner et al. 2003. Extra entries cover D > 3
+    # in case anyone wants to embed extra discriminating axes.
+    _PRIMES = (73856093, 19349663, 83492791, 41202277, 12379193)
+
+    def __init__(
+        self,
+        num_buckets: int | None = None,
+        chunk_size: int = 8192,
+        peak_candidate_budget: int = 20_000_000,
+        verbose: bool = False,
+    ):
+        if num_buckets is not None and (num_buckets & (num_buckets - 1)):
+            raise ValueError(f"num_buckets must be a power of 2; got {num_buckets}")
+        self.num_buckets = num_buckets
+        self.chunk_size = int(chunk_size)
+        self.peak_candidate_budget = int(peak_candidate_budget)
+        self.verbose = bool(verbose)
+
+    @staticmethod
+    def _hash_cells(cells: Tensor, primes: Tensor) -> Tensor:
+        """Primed-XOR hash on cell coordinates. cells: (..., D), primes: (D,)."""
+        h = cells[..., 0] * primes[0]
+        for d in range(1, cells.shape[-1]):
+            h = torch.bitwise_xor(h, cells[..., d] * primes[d])
+        return h
+
+    def query(self, coords_scaled: Tensor, max_neighbors: int = -1) -> Tensor:
+        N, D = coords_scaled.shape
+        device = coords_scaled.device
+        if N == 0:
+            return torch.empty(2, 0, dtype=torch.long, device=device)
+        if D > len(self._PRIMES):
+            raise NotImplementedError(
+                f"SpatialHashBackend supports up to {len(self._PRIMES)} dims; got D={D}"
+            )
+
+        nbins = self.num_buckets if self.num_buckets is not None else max(64, _next_pow2(N))
+        mask = nbins - 1
+
+        # Cell coords, shifted to non-negative so the hash is stable.
+        cell = coords_scaled.floor().to(torch.int64)
+        cell -= cell.min(dim=0).values
+
+        # Dense raveled cell index — used only for the collision check.
+        # int64 supports up to ~10^18 cells, enough for any practical case.
+        grid = (cell.max(dim=0).values + 1).clamp(min=1)
+        strides_list: list[int] = []
+        s = 1
+        for d in range(D - 1, -1, -1):
+            strides_list.append(s)
+            s *= int(grid[d].item())
+        strides = torch.tensor(list(reversed(strides_list)), device=device, dtype=torch.int64)
+        cell_flat = (cell * strides).sum(-1)  # (N,)
+
+        primes = torch.tensor(self._PRIMES[:D], dtype=torch.int64, device=device)
+
+        # Hash + sort by bucket
+        bucket = self._hash_cells(cell, primes) & mask  # (N,)
+        sort_idx = bucket.argsort()
+        sorted_bucket = bucket[sort_idx]
+        sorted_cell_flat = cell_flat[sort_idx]
+        bucket_starts = torch.searchsorted(
+            sorted_bucket, torch.arange(nbins + 1, device=device, dtype=torch.int64)
+        )  # (nbins + 1,)
+
+        offsets = torch.cartesian_prod(
+            *[torch.arange(-1, 2, device=device, dtype=torch.int64) for _ in range(D)]
+        )
+        if offsets.dim() == 1:
+            offsets = offsets.unsqueeze(-1)
+        K = offsets.shape[0]
+
+        # Cheap upper-bound per-source candidate count (overcounts because of
+        # bucket collisions; that's fine for sizing chunks).
+        src_lens = torch.zeros(N, dtype=torch.int64, device=device)
+        for k_idx in range(K):
+            off = offsets[k_idx]
+            nb_cell_k = cell + off
+            nb_bucket_k = self._hash_cells(nb_cell_k, primes) & mask
+            src_lens += bucket_starts[nb_bucket_k + 1] - bucket_starts[nb_bucket_k]
+
+        max_per_source = int(src_lens.max().item())
+        if max_per_source == 0:
+            return torch.empty(2, 0, dtype=torch.long, device=device)
+
+        total_candidates = int(src_lens.sum().item())
+        avg_per_source = total_candidates / max(N, 1)
+        # +1 int64 for cell_flat collision-check column relative to GridHash.
+        bytes_per_candidate = 8 * 7 + 4 * (D + 1) + 1
+
+        adaptive_cap = max(1, self.peak_candidate_budget // max_per_source)
+        chunk = min(self.chunk_size, adaptive_cap, N)
+
+        if self.verbose:
+            peak_bytes = chunk * max_per_source * bytes_per_candidate
+            est_total_bytes = total_candidates * bytes_per_candidate
+            print(
+                f"[neighbors] N={N:,}, num_buckets={nbins:,}, "
+                f"total_candidates={total_candidates:,} (avg {avg_per_source:.1f}, "
+                f"max {max_per_source:,}/source); chunk={chunk:,} -> "
+                f"peak ~{peak_bytes/1e9:.2f} GB/chunk, "
+                f"~{est_total_bytes/1e9:.2f} GB total work; "
+                f"grid {tuple(int(g) for g in grid)}"
+            )
+
+        rows_list, cols_list = [], []
+        for s_start in range(0, N, chunk):
+            s_end = min(s_start + chunk, N)
+            M = s_end - s_start
+            chunk_cell = cell[s_start:s_end]  # (M, D)
+
+            nb_cell = chunk_cell.unsqueeze(1) + offsets.unsqueeze(0)  # (M, K, D)
+            nb_bucket = self._hash_cells(nb_cell, primes) & mask  # (M, K)
+            nb_cell_flat = (nb_cell * strides).sum(-1)  # (M, K)
+
+            starts = bucket_starts[nb_bucket]
+            ends = bucket_starts[nb_bucket + 1]
+            lens = ends - starts
+
+            flat_starts = starts.reshape(-1)
+            flat_lens = lens.reshape(-1)
+            flat_nb_cell_flat = nb_cell_flat.reshape(-1)
+
+            total = int(flat_lens.sum().item())
+            if total == 0:
+                continue
+
+            seg_starts = flat_starts.repeat_interleave(flat_lens)
+            cum = flat_lens.cumsum(0)
+            cum_starts = torch.cat(
+                [torch.zeros(1, dtype=cum.dtype, device=device), cum[:-1]]
+            )
+            within = torch.arange(total, device=device, dtype=torch.int64) \
+                - cum_starts.repeat_interleave(flat_lens)
+            cand_sorted_idx = seg_starts + within
+            cand_j = sort_idx[cand_sorted_idx]
+            cand_cell_flat = sorted_cell_flat[cand_sorted_idx]
+            expected_cell_flat = flat_nb_cell_flat.repeat_interleave(flat_lens)
+
+            i_per_segment = torch.arange(M, device=device).repeat_interleave(K)
+            cand_i_local = i_per_segment.repeat_interleave(flat_lens)
+
+            # Collision check: candidate's actual cell must equal the queried cell.
+            collision_ok = cand_cell_flat == expected_cell_flat
+            diff = coords_scaled[cand_i_local + s_start] - coords_scaled[cand_j]
+            d2 = diff.pow(2).sum(dim=-1)
+            keep = collision_ok & (d2 <= 1.0) & (cand_i_local + s_start != cand_j)
+            local_rows = cand_i_local[keep]
+            cols_kept = cand_j[keep]
+            d2_kept = d2[keep]
+
+            if 0 < max_neighbors < N:
+                local_rows, cols_kept = _apply_per_row_topk(
+                    local_rows, cols_kept, d2_kept, M, max_neighbors
+                )
+
+            rows_list.append(local_rows + s_start)
+            cols_list.append(cols_kept)
+
+        if not rows_list:
+            return torch.empty(2, 0, dtype=torch.long, device=device)
+        return torch.stack([torch.cat(rows_list), torch.cat(cols_list)])
 
 
 def _apply_per_row_topk(

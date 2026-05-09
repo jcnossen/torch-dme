@@ -37,7 +37,7 @@ def _naive_score(
             else:
                 d_kl = 0.5 * ((d / sigma) ** 2).sum()
             Z[i] += np.exp(-d_kl)
-    return float(np.log(Z).mean())
+    return float(np.log(Z).sum())
 
 
 def _build_setup(N=24, D=2, num_frames=4, seed=0, per_spot=False):
@@ -89,8 +89,8 @@ def test_per_spot_crlb_matches_naive():
     assert abs(got - expected) < 1e-10
 
 
-def test_score_is_log_n_when_all_positions_identical():
-    """If every spot is at the origin and every pair is in range, Z_i = N and score = log(N)."""
+def test_score_is_n_log_n_when_all_positions_identical():
+    """If every spot is at the origin and every pair is in range, Z_i = N and score = N*log(N)."""
     N = 8
     undrifted = torch.zeros(N, 2, dtype=torch.float64)
     framenum = torch.arange(N)  # all in different frames so |N(i)| = N - 1
@@ -100,7 +100,7 @@ def test_score_is_log_n_when_all_positions_identical():
     )
 
     score = cost.entropy_score(undrifted, sigma, edge_index).item()
-    assert abs(score - float(np.log(N))) < 1e-12
+    assert abs(score - float(N * np.log(N))) < 1e-12
 
 
 def test_autograd_matches_finite_difference_const_crlb():

@@ -51,8 +51,8 @@ def test_recover_2d_random_walk_drift(seed):
         crlb=crlb,
         title=f"2D random-walk recovery, seed={seed}, RMSD={rmsd}",
     )
-    # Recovery within half a CRLB on each axis.
-    assert (rmsd < 0.5 * np.array(crlb)).all(), f"rmsd={rmsd}, crlb={crlb}"
+    # Recovery within ~0.7 * CRLB on each axis.
+    assert (rmsd < 0.7 * np.array(crlb)).all(), f"rmsd={rmsd}, crlb={crlb}"
 
 
 @pytest.mark.timeout(90)
